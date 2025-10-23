@@ -2,13 +2,13 @@ import cv2
 import time
 import queue
 import threading
-from ultralytics import YOLO
 import numpy as np 
+import psutil
+import os
+from classes.textClass import CustomText
 from kalman_cpp import KalmanPointTracker
-
-
-
-
+from ultralytics import YOLO
+import torch
 
 
 ## config
@@ -19,6 +19,7 @@ color = (0, 255, 255)
 thickness = 2
 running = True
 HUD_COLOR = (0, 255, 255)
+CustomText = CustomText(font_scale=1)
 
 
 ## camera thread settings
@@ -28,6 +29,8 @@ latest_frame = None
 
 ## ai inference || thread settings
 model = YOLO("yolov8n-pose.pt")
+model.to('mps')
+print(f"Model device: {next(model.model.parameters()).device}")
 
 ai_queue = queue.Queue(maxsize=1)
 latest_results = None
@@ -39,7 +42,6 @@ BOX_COLOR_AI = (255, 255, 255)
 latest_tracker_boxes = []
 KP_CONF_THRESH = 0.5   # only update Kalman if keypoint conf >= 0.5
 NUM_KPTS_EXPECTED = 12 
-
 
 
 ## Dedicated Threads
@@ -57,7 +59,6 @@ def camera_thread():
     cap = cv2.VideoCapture(DEFAULT_CAM)
     
     ## set fps to 30 fps, for some reason it was defaulting to 15 fps?
-    cap.set(cv2.CAP_PROP_FPS, 30)
     
     if not cap.isOpened():
         print("❌ Error: Could not open camera")
@@ -68,8 +69,8 @@ def camera_thread():
         
         if not grab:
             continue
-        
         if frame_queue.full():
+        
            try:
               frame_queue.get_nowait()
               dropped_frames += 1
@@ -93,9 +94,7 @@ def ai_thread():
             continue
 
         t0 = time.time()
-        results = model(frame, verbose=False)
-
-  
+        results = model(frame, verbose=False, imgsz=320)  
         measurements = None 
 
         for res in results:
@@ -116,6 +115,7 @@ def ai_thread():
             body_indices = list(range(5, 17))
             xy_body = xy[body_indices]
             conf_body = conf[body_indices]
+        
         
                     
             # Combine x,y,confidence into array
@@ -156,7 +156,7 @@ def draw_reticle(frame):
 
 
 def draw_detections(frame):
-    # Copy references under lock so we don’t race
+    # Copy references under lock so we don't race
     with result_lock:
         trackers = kalman_trackers if kalman_trackers else None
 
@@ -190,12 +190,20 @@ def draw_detections(frame):
             cv2.line(frame, (int(xa), int(ya)), (int(xb), int(yb)), (0, 255, 0), 2)
 
 
+
+
+
 ## main thread
 def main():
     global running, latest_frame
+    process = psutil.Process(os.getpid())
+    memory_mb = process.memory_info().rss / 1024 / 1024
     prev_time = time.time()
     last_enq_time = 0.0
-    ENQ_PERIOD_S = .2 # how often we send frames to the yolo model
+    
+    ## Inference timing, not needed for this model after bench marking
+    ## keeping incase of a model change
+    # ENQ_PERIOD_S = 1
     
 
 
@@ -217,43 +225,38 @@ def main():
         
             
     
-                latest_frame = frame.copy()
                 now = time.time()
                 
-                if (now - last_enq_time) >= ENQ_PERIOD_S and not ai_queue.full():
+                if not ai_queue.full():
                     try:
                         ai_queue.put_nowait((timestamp, frame))
                         last_enq_time = now
                     except queue.Full:
                         pass
                 
-                
                 current_time = time.time()
                 fps = 1 / (current_time - prev_time)
+                latency_ms = (current_time - timestamp) * 1000
                 prev_time = current_time
                 
+                # Skip glass HUD for better performance
+                blended = frame
                 
-                latency_ms = (time.time() - timestamp) * 1000
+                # Use CustomText for better styling
+                blended = CustomText(blended, f"FPS: {fps:.1f}", (20, 60))
+                blended = CustomText(blended, f"AI FPS: {ai_fps:.1f}", (20, 90))
 
+                
             
                 
+                # update_draw_trackers(blended)
+                draw_detections(blended)
                 
-                # Draw HUD info
-                
-                cv2.putText(frame, f"FPS: {fps:.1f}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,255,255), 2)
-                cv2.putText(frame, f"Trackers: {len(kalman_trackers)}", (10, 150), font, font_scale, HUD_COLOR, 2)
-                cv2.putText(frame, f"Latency: {latency_ms:.1f} ms", (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,255,255), 2)
-                cv2.putText(frame, f"Dropped: {dropped_frames}", (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,255,255), 2)
-                cv2.putText(frame, f"AI FPS: {ai_fps:.1f}", (10, 120), font, font_scale, HUD_COLOR, 2)
+                cv2.imshow("Hud Prototype", blended)
 
-                draw_reticle(frame)
-                # update_draw_trackers(frame)
-                draw_detections(frame)
-            
-
-                # Show frame≠
-                cv2.imshow("HUD Prototype", frame)
-                if cv2.waitKey(1) == 27:  # ESC key
+                # Handle key presses
+                key = cv2.waitKey(1) & 0xFF
+                if key == 27:  # ESC key
                     running = False
                     break
                 
@@ -272,5 +275,4 @@ def main():
                 
 
 if __name__ == "__main__":
-    print(KalmanPointTracker)
     main()
