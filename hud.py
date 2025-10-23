@@ -2,9 +2,13 @@ import cv2
 import time
 import queue
 import threading
-from ultralytics import YOLO
 import numpy as np 
-from filterpy.kalman import KalmanFilter
+import psutil
+import os
+from classes.textClass import CustomText
+from kalman_cpp import KalmanPointTracker
+from ultralytics import YOLO
+import torch
 
 
 ## config
@@ -15,6 +19,7 @@ color = (0, 255, 255)
 thickness = 2
 running = True
 HUD_COLOR = (0, 255, 255)
+CustomText = CustomText(font_scale=1)
 
 
 ## camera thread settings
@@ -24,6 +29,8 @@ latest_frame = None
 
 ## ai inference || thread settings
 model = YOLO("yolov8n-pose.pt")
+model.to('mps')
+print(f"Model device: {next(model.model.parameters()).device}")
 
 ai_queue = queue.Queue(maxsize=1)
 latest_results = None
@@ -33,36 +40,8 @@ ai_fps = 0
 kalman_trackers = []
 BOX_COLOR_AI = (255, 255, 255)
 latest_tracker_boxes = []
-CONFIDENCE_THRESHOLD = 0.5
-
-
-
-
-# The KalmanPointTracker class implements a Kalman filter for tracking
-# each joint gets a prediction and update, this is for smoothness
-class KalmanPointTracker:
-    def __init__(self, x, y):
-        self.kf = KalmanFilter(dim_x=4, dim_z=2)
-        self.kf.F = np.array([[1, 0, 1, 0],
-                              [0, 1, 0, 1],
-                              [0, 0, 1, 0],
-                              [0, 0, 0, 1]])   
-        self.kf.H = np.array([[1, 0, 0, 0],
-                              [0, 1, 0, 0]])   
-        self.kf.P *= 1000.0
-        self.kf.R = np.eye(2) * 5
-        self.kf.Q = np.eye(4) * 0.01
-        self.kf.x = np.array([[x], [y], [0], [0]])
-
-    def predict(self):
-        self.kf.predict()
-        return self.kf.x[0, 0], self.kf.x[1, 0]
-
-    def update(self, x, y):
-        self.kf.update(np.array([[x], [y]]))
-        return self.kf.x[0, 0], self.kf.x[1, 0]
-
-
+KP_CONF_THRESH = 0.5   # only update Kalman if keypoint conf >= 0.5
+NUM_KPTS_EXPECTED = 12 
 
 
 ## Dedicated Threads
@@ -80,7 +59,6 @@ def camera_thread():
     cap = cv2.VideoCapture(DEFAULT_CAM)
     
     ## set fps to 30 fps, for some reason it was defaulting to 15 fps?
-    cap.set(cv2.CAP_PROP_FPS, 30)
     
     if not cap.isOpened():
         print("❌ Error: Could not open camera")
@@ -91,8 +69,8 @@ def camera_thread():
         
         if not grab:
             continue
-        
         if frame_queue.full():
+        
            try:
               frame_queue.get_nowait()
               dropped_frames += 1
@@ -107,7 +85,7 @@ def camera_thread():
     cap.release()
     
 def ai_thread():
-    global latest_results, ai_fps, kalman_trackers
+    global kalman_trackers, ai_fps
 
     while running:
         try:
@@ -115,61 +93,55 @@ def ai_thread():
         except queue.Empty:
             continue
 
-        start = time.time()
-        results = model(frame, verbose=False)
-        smoothed_keypoints = []
+        t0 = time.time()
+        results = model(frame, verbose=False, imgsz=320)  
+        measurements = None 
 
         for res in results:
+            ## just skip if no keypoints 
             if res.keypoints is None or len(res.keypoints.xy) == 0:
                 continue
+            
+            
+            ## for now we are just gonna extract kp from a single peroson, grabbing kps and confidence
+            xy = res.keypoints.xy[0].cpu().numpy()        
+            conf = res.keypoints.conf[0].cpu().numpy()  
+            
+            
+            if xy.shape[0] != 17:  # Make sure we have all 17 keypoints first
+                 continue
+            
+            ## grab keypoints from body only 
+            body_indices = list(range(5, 17))
+            xy_body = xy[body_indices]
+            conf_body = conf[body_indices]
+        
+        
+                    
+            # Combine x,y,confidence into array
+            measurements = np.concatenate([xy_body, conf_body[:, None]], axis=1)
+            break
+        if measurements is not None:
+            # Lock thread, if we have a person
+            with result_lock:
+                if not kalman_trackers or len(kalman_trackers) != NUM_KPTS_EXPECTED:
+                    kalman_trackers = [KalmanPointTracker(float(x), float(y))
+                                       for (x, y, c) in measurements]
 
-            # Handle multiple people
-            for person_kpts in res.keypoints.xy.cpu().numpy():
-                if not kalman_trackers or len(kalman_trackers) != len(person_kpts):
-                    kalman_trackers = [KalmanPointTracker(x, y) for (x, y) in person_kpts]
+                # Update each joint: only if confidence is good; otherwise just predict
+                for i, (x, y, c) in enumerate(measurements):
+                    if c >= KP_CONF_THRESH:
+                        kalman_trackers[i].update(float(x), float(y))
+                    else:
+                        # burn a predict step so the filter advances but doesn’t snap to bad data
+                        kalman_trackers[i].predict()
 
-                # Update trackers with new YOLO detections
-                for tracker, (x, y) in zip(kalman_trackers, person_kpts):
-                    tracker.update(x, y)
+        ai_fps = 1.0 / max(1e-6, (time.time() - t0))
 
-        # Save timestamp so we know when the AI updated
-        with result_lock:
-            latest_results = (ts, None)
-        ai_fps = 1.0 / (time.time() - start)
         
 
 ## drawing functions      
-def draw_detections(frame):
-    global kalman_trackers
-    now = time.time()
 
-    # Predict forward every frame (even between YOLO inferences)
-    predicted_points = []
-    for tracker in kalman_trackers:
-        x, y = tracker.predict()
-        predicted_points.append((x, y))
-
-    if not predicted_points:
-        return
-
-    SKELETON = [
-        (5, 7), (7, 9),
-        (6, 8), (8, 10),
-        (5, 6),
-        (11, 12),
-        (5, 11), (6, 12)
-    ]
-
-    # Draw joints
-    for (x, y) in predicted_points:
-        cv2.circle(frame, (int(x), int(y)), 3, (0, 255, 255), -1)
-
-    # Draw bone, lines in between each joint 
-    for (a, b) in SKELETON:
-        if a < len(predicted_points) and b < len(predicted_points):
-            xa, ya = predicted_points[a]
-            xb, yb = predicted_points[b]
-            cv2.line(frame, (int(xa), int(ya)), (int(xb), int(yb)), (0, 255, 0), 2)
 
 def draw_reticle(frame):
     """Draws a simple reticle in the center of the frame."""
@@ -183,14 +155,55 @@ def draw_reticle(frame):
     cv2.line(frame, (cx, cy - line_len), (cx, cy + line_len), color, 2)
 
 
+def draw_detections(frame):
+    # Copy references under lock so we don't race
+    with result_lock:
+        trackers = kalman_trackers if kalman_trackers else None
+
+    if not trackers:
+        return 
+
+    # Predict forward every display frame (this smooths motion between YOLO updates)
+    predicted_points = []
+    for kf in trackers:
+        px, py = kf.predict()   # advances state
+        predicted_points.append((px, py))
+
+    # Body-only skeleton 
+    SKELETON = [
+        (0, 1), (0, 6), (1, 7),           # shoulders and shoulder→hip lines
+        (6, 7),                           # hips  
+        (0, 2), (2, 4),                   # left arm
+        (1, 3), (3, 5),                   # right arm
+        (6, 8), (8, 10),                  # left leg
+        (7, 9), (9, 11)                   # right leg
+    ]
+    # Draw joints
+    for (x, y) in predicted_points:
+        cv2.circle(frame, (int(x), int(y)), 3, (0, 255, 255), -1)
+
+    # Draw bones
+    for (a, b) in SKELETON:
+        if a < len(predicted_points) and b < len(predicted_points):
+            xa, ya = predicted_points[a]
+            xb, yb = predicted_points[b]
+            cv2.line(frame, (int(xa), int(ya)), (int(xb), int(yb)), (0, 255, 0), 2)
+
+
+
 
 
 ## main thread
 def main():
     global running, latest_frame
+    process = psutil.Process(os.getpid())
+    memory_mb = process.memory_info().rss / 1024 / 1024
     prev_time = time.time()
     last_enq_time = 0.0
-    ENQ_PERIOD_S = .2 # how often we send frames to the yolo model
+    
+    ## Inference timing, not needed for this model after bench marking
+    ## keeping incase of a model change
+    # ENQ_PERIOD_S = 1
     
 
 
@@ -212,41 +225,38 @@ def main():
         
             
     
-                latest_frame = frame.copy()
                 now = time.time()
                 
-                if (now - last_enq_time) >= ENQ_PERIOD_S and not ai_queue.full():
+                if not ai_queue.full():
                     try:
                         ai_queue.put_nowait((timestamp, frame))
                         last_enq_time = now
                     except queue.Full:
                         pass
                 
-                
                 current_time = time.time()
                 fps = 1 / (current_time - prev_time)
+                latency_ms = (current_time - timestamp) * 1000
                 prev_time = current_time
                 
+                # Skip glass HUD for better performance
+                blended = frame
                 
-                latency_ms = (time.time() - timestamp) * 1000
+                # Use CustomText for better styling
+                blended = CustomText(blended, f"FPS: {fps:.1f}", (20, 60))
+                blended = CustomText(blended, f"AI FPS: {ai_fps:.1f}", (20, 90))
 
+                
             
                 
+                # update_draw_trackers(blended)
+                draw_detections(blended)
                 
-                # Draw HUD info
-                cv2.putText(frame, f"FPS: {fps:.1f}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,255,255), 2)
-                cv2.putText(frame, f"Latency: {latency_ms:.1f} ms", (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,255,255), 2)
-                cv2.putText(frame, f"Dropped: {dropped_frames}", (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,255,255), 2)
-                cv2.putText(frame, f"AI FPS: {ai_fps:.1f}", (10, 120), font, font_scale, HUD_COLOR, 2)
+                cv2.imshow("Hud Prototype", blended)
 
-                draw_reticle(frame)
-                # update_draw_trackers(frame)
-                draw_detections(frame)
-            
-
-                # Show frame≠
-                cv2.imshow("HUD Prototype", frame)
-                if cv2.waitKey(1) == 27:  # ESC key
+                # Handle key presses
+                key = cv2.waitKey(1) & 0xFF
+                if key == 27:  # ESC key
                     running = False
                     break
                 
